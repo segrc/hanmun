@@ -82,6 +82,7 @@ private:
     void ApplyMode(Mode m);
     void SyncMode();
     void Resend(UINT vk);
+    void ResendLater(UINT vk);
     void Retype(size_t backspaces, const std::wstring& text);
     static bool IsTransitory(ITfContext* ctx);
     void ResetState();

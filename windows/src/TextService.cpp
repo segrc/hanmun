@@ -436,7 +436,7 @@ TextService::Action TextService::Classify(WPARAM vk) const {
     if (!comp) return a;
     if (vk == VK_BACK) a.act = (trans_ && hg_.Empty()) ? Act::CommitPass : Act::Back;
     else if (vk == VK_ESCAPE) a.act = Act::CommitEat;
-    else if (vk == VK_RETURN) a.act = mode_ == Mode::Hanmun ? Act::CommitEat : Act::CommitPass;
+    else if (vk == VK_RETURN) a.act = (mode_ == Mode::Hanmun && !trans_) ? Act::CommitEat : Act::CommitPass;   // 한 글자씩 확정하는 앱(카톡)은 Enter 한 번에
     else {
         // 글자가 나오는 키(문장부호·숫자·띄어쓰기)는 조합을 확정하면서 그 글자도 직접 넣는다.
         // (키를 앱에 넘기면 크롬·Claude 앱 등에서 그 글자가 빠지는 일이 있다)
@@ -477,7 +477,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM w, LPARAM l, BOO
     Action a = Classify(w);
     // 방향키·Enter·Tab 처럼 조합만 끝내면 되는 키: 키를 받기 전에 조합을 끝내 두고 키는 손대지 않고 앱에 넘긴다.
     // (입력기가 키를 가져갔다 넘기면 엑셀·크롬 등에서 키가 무시되거나 다르게 처리되는 일이 있어서)
-    if (ctx && a.act == Act::CommitPass) {
+    if (ctx && a.act == Act::CommitPass && w != VK_RETURN) {
         HRESULT hr = RunEdit(ctx, TF_ES_SYNC | TF_ES_READWRITE, [this, ctx](TfEditCookie ec) { CommitAll(ec, ctx); lastChar_.clear(); });
         if (SUCCEEDED(hr) && !Composing()) { *eaten = FALSE; return S_OK; }
     }
@@ -494,7 +494,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM, BOOL* eat
     if (a.act == Act::None) return S_OK;
     RunEdit(ctx, TF_ES_SYNC | TF_ES_READWRITE, [this, ctx, a](TfEditCookie ec) { Execute(ec, ctx, a); });
     *eaten = TRUE;
-    if (a.act == Act::CommitPass) {
+    if (a.act == Act::CommitPass && w == VK_RETURN) {
+        // Enter: 기본 한국어 입력기처럼 조합을 확정하고(키는 입력기가 받고) 앱이 확정을 다 처리한 뒤에
+        // Enter 를 다시 보낸다. 조합 중에 Enter 가 들어가면 크롬·Claude 앱·카톡은 그 Enter 를 무시한다.
+        ResendLater((UINT)w);
+    } else if (a.act == Act::CommitPass) {
         // 한글 모드(한 글자 조합)는 기본 한국어 입력기처럼 확정하고 키를 그대로 넘긴다
         if (mode_ == Mode::Hangul && !trans_) *eaten = FALSE;
         // 한문 모드: 여러 글자 조합을 확정한 뒤 같은 키를 다시 보낸다
@@ -502,6 +506,51 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM, BOOL* eat
         else Resend((UINT)w);
     }
     return S_OK;
+}
+
+namespace {
+// 나중에 다시 보낼 키 (스레드마다 하나)
+thread_local UINT t_resendVk = 0;
+thread_local bool t_resendShift = false, t_resendCtrl = false, t_resendAlt = false;
+thread_local UINT_PTR t_resendTimer = 0;
+
+void CALLBACK ResendTimerProc(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    t_resendTimer = 0;
+    UINT vk = t_resendVk;
+    t_resendVk = 0;
+    if (!vk) return;
+    std::vector<INPUT> in;
+    auto key = [&](WORD v, bool up) {
+        INPUT i = {};
+        i.type = INPUT_KEYBOARD;
+        i.ki.wVk = v;
+        i.ki.wScan = (WORD)MapVirtualKeyW(v, MAPVK_VK_TO_VSC);
+        i.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+        i.ki.dwExtraInfo = kResent;
+        in.push_back(i);
+    };
+    // 그사이 손을 뗀 Shift·Ctrl·Alt 는 다시 눌러서 보낸다 (Shift+Enter 줄바꿈 등)
+    std::vector<WORD> mods;
+    if (t_resendShift && GetAsyncKeyState(VK_SHIFT) >= 0) mods.push_back(VK_SHIFT);
+    if (t_resendCtrl && GetAsyncKeyState(VK_CONTROL) >= 0) mods.push_back(VK_CONTROL);
+    if (t_resendAlt && GetAsyncKeyState(VK_MENU) >= 0) mods.push_back(VK_MENU);
+    for (WORD m : mods) key(m, false);
+    key((WORD)vk, false);
+    key((WORD)vk, true);
+    for (auto it = mods.rbegin(); it != mods.rend(); ++it) key(*it, true);
+    SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
+}
+}  // namespace
+
+void TextService::ResendLater(UINT vk) {
+    t_resendVk = vk;
+    t_resendShift = GetKeyState(VK_SHIFT) < 0;
+    t_resendCtrl = GetKeyState(VK_CONTROL) < 0;
+    t_resendAlt = GetKeyState(VK_MENU) < 0;
+    if (t_resendTimer) KillTimer(nullptr, t_resendTimer);
+    t_resendTimer = SetTimer(nullptr, 0, 15, ResendTimerProc);   // 앱이 확정 메시지를 먼저 처리하도록 잠깐 뒤에
+    if (!t_resendTimer) ResendTimerProc(nullptr, 0, 0, 0);
 }
 
 void TextService::Resend(UINT vk) {
